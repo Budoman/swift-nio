@@ -23,9 +23,6 @@ import XCTest
 
 class StreamChannelTest: XCTestCase {
     override func setUpWithError() throws {
-        #if os(Windows)
-        throw XCTSkip("These stream-channel tests crash on Windows")
-        #endif
     }
 
     var buffer: ByteBuffer! = nil

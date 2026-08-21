@@ -1136,7 +1136,18 @@ class BaseSocketChannel<SocketType: BaseSocketProtocol>: SelectableChannel, Chan
     // other words: Failing to unregister the whole selector will cause NIO to spin at 100% CPU constantly delivering
     // the `reset` event.
     final func reset() {
+        // NIODIAG (temporary instrumentation, not for merge)
+        #if os(Windows)
+        print("NIODIAG reset() enter active=\(self.lifecycleManager.isActive)")
+        #endif
         self.readEOF0()
+        #if os(Windows)
+        print(
+            "NIODIAG reset() afterReadEOF0 socketOpen=\(self.socket.isOpen)"
+                + " active=\(self.lifecycleManager.isActive)"
+                + " willForceFullClose=\(self.socket.isOpen)"
+        )
+        #endif
 
         if self.socket.isOpen {
             assert(self.lifecycleManager.isPreRegistered)

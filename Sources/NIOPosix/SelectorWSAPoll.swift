@@ -335,6 +335,20 @@ extension Selector: _SelectorBackendProtocol {
                 // in any case we only want what the user is currently registered for & what we got
                 selectorEvent = selectorEvent.intersection(registration.interested)
 
+                // NIODIAG (temporary instrumentation, not for merge)
+                // rawValue bits: reset=1 readEOF=2 read=4 write=8 writeEOF=16 error=32
+                print(
+                    "NIODIAG poll fd=\(fd)"
+                        + " revents=0x\(String(UInt16(bitPattern: pollFD.revents), radix: 16))"
+                        + " POLLRDNORM=\(Int32(pollFD.revents) & WinSDK.POLLRDNORM != 0)"
+                        + " POLLWRNORM=\(Int32(pollFD.revents) & WinSDK.POLLWRNORM != 0)"
+                        + " POLLERR=\(Int32(pollFD.revents) & WinSDK.POLLERR != 0)"
+                        + " POLLHUP=\(Int32(pollFD.revents) & WinSDK.POLLHUP != 0)"
+                        + " mappedRaw=\(SelectorEventSet(revents: pollFD.revents).rawValue)"
+                        + " interestedRaw=\(registration.interested.rawValue)"
+                        + " finalRaw=\(selectorEvent.rawValue)"
+                )
+
                 guard selectorEvent != ._none else {
                     continue
                 }

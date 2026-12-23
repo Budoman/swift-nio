@@ -341,6 +341,11 @@ extension Selector: _SelectorBackendProtocol {
                 }
                 // reset the revents
                 self.pollFDs[i].revents = 0
+
+                // WSAPoll sets POLLNVAL on the entries it ignores.
+                guard !pollFD.isParked else {
+                    continue
+                }
                 let fd = pollFD.fd
 
                 // Check if this is the wakeup socket

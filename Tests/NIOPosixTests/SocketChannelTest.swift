@@ -20,6 +20,10 @@ import XCTest
 
 @testable import NIOPosix
 
+#if os(Windows)
+import WinSDK
+#endif
+
 extension Array {
     /// A helper function that asserts that a predicate is true for all elements.
     fileprivate func assertAll(_ predicate: (Element) -> Bool) {
@@ -31,7 +35,7 @@ extension Array {
     }
 }
 
-final class SocketChannelTest: XCTestCase {
+class SocketChannelTest: XCTestCase {
     /// Validate that channel options are applied asynchronously.
     public func testAsyncSetOption() throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
@@ -75,8 +79,7 @@ final class SocketChannelTest: XCTestCase {
     }
 
     func testStreamWritesSurviveSocketBackpressure() throws {
-        /// The channel event loop confines all mutable state.
-        final class AccumulateReadsHandler: ChannelInboundHandler, @unchecked Sendable {
+        final class AccumulateReadsHandler: ChannelInboundHandler {
             typealias InboundIn = ByteBuffer
 
             private let expectedByteCount: Int
@@ -111,35 +114,43 @@ final class SocketChannelTest: XCTestCase {
             }
         }
 
-        func runTest(receiver: Channel, sender: Channel) throws {
-            let totalByteCount = 4 * 1024 * 1024
-            let chunkSize = 4 * 1024
+        let totalByteCount = 4 * 1024 * 1024
+
+        func runTest(receiver: Channel, sender: Channel, chunkSize: Int, flushEachChunk: Bool) throws {
             let receivedPromise = receiver.eventLoop.makePromise(of: ByteBuffer.self)
 
             try receiver.setOption(.autoRead, value: false).wait()
-            try receiver.setOption(.socketOption(.so_rcvbuf), value: 1_024).wait()
-            try sender.setOption(.socketOption(.so_sndbuf), value: 1_024).wait()
-            try receiver.pipeline.addHandler(
-                AccumulateReadsHandler(
-                    expectedByteCount: totalByteCount,
-                    completionPromise: receivedPromise
+            try receiver.setOption(.socketOption(.so_rcvbuf), value: 64 * 1024).wait()
+            try sender.setOption(.socketOption(.so_sndbuf), value: 64 * 1024).wait()
+            try receiver.eventLoop.submit {
+                try receiver.pipeline.syncOperations.addHandler(
+                    AccumulateReadsHandler(
+                        expectedByteCount: totalByteCount,
+                        completionPromise: receivedPromise
+                    )
                 )
-            ).wait()
+            }.wait()
 
-            var expected = sender.allocator.buffer(capacity: totalByteCount)
-            expected.writeBytes((0..<totalByteCount).map { UInt8(truncatingIfNeeded: $0) })
+            // Counting in four-byte integers makes every chunk distinct, so a misplaced one is caught.
+            var payload = sender.allocator.buffer(capacity: totalByteCount)
+            for value in 0..<UInt32(totalByteCount / MemoryLayout<UInt32>.size) {
+                payload.writeInteger(value)
+            }
+            let expected = payload
 
             // Keeping reads disabled while several megabytes are flushed forces the sender through
             // kernel backpressure before the peer can drain the socket.
-            for offset in stride(from: 0, to: totalByteCount - chunkSize, by: chunkSize) {
-                sender.write(
-                    expected.getSlice(at: offset, length: chunkSize)!,
-                    promise: nil
-                )
+            let writeFuture = sender.eventLoop.flatSubmit {
+                var lastWrite = sender.eventLoop.makeSucceededVoidFuture()
+                for offset in stride(from: 0, to: totalByteCount, by: chunkSize) {
+                    lastWrite = sender.write(expected.getSlice(at: offset, length: chunkSize)!)
+                    if flushEachChunk {
+                        sender.flush()
+                    }
+                }
+                sender.flush()
+                return lastWrite
             }
-            let writeFuture = sender.writeAndFlush(
-                expected.getSlice(at: totalByteCount - chunkSize, length: chunkSize)!
-            )
             let writeRemainedPending = try sender.eventLoop.submit {
                 !writeFuture.isFulfilled
             }.wait()
@@ -150,7 +161,186 @@ final class SocketChannelTest: XCTestCase {
             XCTAssertEqual(expected, try receivedPromise.futureResult.wait())
         }
 
-        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true, runTest)
+        // Many small buffers in one flush go out through `writev`.
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+            try runTest(receiver: receiver, sender: sender, chunkSize: 4 * 1024, flushEachChunk: false)
+        }
+
+        // A single flushed buffer goes out through `send`. Winsock accepts a buffer of any size while
+        // the send buffer has space left, so on Windows only the second flush can hit would-block.
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+            try runTest(receiver: receiver, sender: sender, chunkSize: 1024 * 1024, flushEachChunk: true)
+        }
+    }
+
+    func testReadThatExactlyFillsTheBufferSurvivesReadBackpressure() throws {
+        final class AccumulateReadsHandler: ChannelInboundHandler {
+            typealias InboundIn = ByteBuffer
+
+            private let chunkSize: Int
+            private let firstReadCompletePromise: EventLoopPromise<Void>
+            private let completionPromise: EventLoopPromise<ByteBuffer>
+            private var received = ByteBuffer()
+
+            init(
+                chunkSize: Int,
+                firstReadCompletePromise: EventLoopPromise<Void>,
+                completionPromise: EventLoopPromise<ByteBuffer>
+            ) {
+                self.chunkSize = chunkSize
+                self.firstReadCompletePromise = firstReadCompletePromise
+                self.completionPromise = completionPromise
+            }
+
+            func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+                var buffer = Self.unwrapInboundIn(data)
+                self.received.writeBuffer(&buffer)
+            }
+
+            func channelReadComplete(context: ChannelHandlerContext) {
+                if self.received.readableBytes >= self.chunkSize {
+                    self.firstReadCompletePromise.succeed()
+                }
+                if self.received.readableBytes >= 2 * self.chunkSize {
+                    self.completionPromise.succeed(self.received)
+                }
+                context.fireChannelReadComplete()
+            }
+
+            func errorCaught(context: ChannelHandlerContext, error: Error) {
+                self.firstReadCompletePromise.fail(error)
+                self.completionPromise.fail(error)
+            }
+
+            func channelInactive(context: ChannelHandlerContext) {
+                self.firstReadCompletePromise.fail(ChannelError.eof)
+                self.completionPromise.fail(ChannelError.eof)
+                context.fireChannelInactive()
+            }
+        }
+
+        try withCrossConnectedTCPChannels { receiver, sender in
+            let firstChunk = ByteBuffer(string: "01234567")
+            let secondChunk = ByteBuffer(string: "89abcdef")
+            let firstReadCompletePromise = receiver.eventLoop.makePromise(of: Void.self)
+            let receivedPromise = receiver.eventLoop.makePromise(of: ByteBuffer.self)
+
+            try receiver.setOption(
+                .recvAllocator,
+                value: FixedSizeRecvByteBufferAllocator(capacity: firstChunk.readableBytes)
+            ).wait()
+            try receiver.eventLoop.submit {
+                try receiver.pipeline.syncOperations.addHandler(
+                    AccumulateReadsHandler(
+                        chunkSize: firstChunk.readableBytes,
+                        firstReadCompletePromise: firstReadCompletePromise,
+                        completionPromise: receivedPromise
+                    )
+                )
+            }.wait()
+
+            // A read that fills the whole buffer makes the channel read again right away. Holding the
+            // second chunk back until the read cycle is over means that extra read finds no data.
+            try sender.writeAndFlush(firstChunk).wait()
+            try firstReadCompletePromise.futureResult.wait()
+            try sender.writeAndFlush(secondChunk).wait()
+
+            XCTAssertEqual(ByteBuffer(string: "0123456789abcdef"), try receivedPromise.futureResult.wait())
+        }
+    }
+
+    func testReadFailsWithConnectionResetWhenPeerResets() throws {
+        final class ErrorHandler: ChannelInboundHandler {
+            typealias InboundIn = ByteBuffer
+
+            private let errorPromise: EventLoopPromise<Error>
+
+            init(errorPromise: EventLoopPromise<Error>) {
+                self.errorPromise = errorPromise
+            }
+
+            func errorCaught(context: ChannelHandlerContext, error: Error) {
+                self.errorPromise.succeed(error)
+            }
+
+            func channelInactive(context: ChannelHandlerContext) {
+                self.errorPromise.fail(ChannelError.eof)
+                context.fireChannelInactive()
+            }
+        }
+
+        try withCrossConnectedTCPChannels { receiver, sender in
+            let errorPromise = receiver.eventLoop.makePromise(of: Error.self)
+            try receiver.eventLoop.submit {
+                try receiver.pipeline.syncOperations.addHandler(ErrorHandler(errorPromise: errorPromise))
+            }.wait()
+
+            // Closing with a zero linger timeout sends RST instead of FIN.
+            let socketOptions = try XCTUnwrap(sender as? SocketOptionProvider)
+            try socketOptions.setSoLinger(linger(l_onoff: 1, l_linger: 0)).wait()
+            try sender.close().wait()
+
+            let error = try XCTUnwrap(try errorPromise.futureResult.wait() as? IOError)
+            #if os(Windows)
+            guard case .winsock(WSAECONNRESET) = error.error else {
+                return XCTFail("Expected WSAECONNRESET, got \(error)")
+            }
+            #else
+            XCTAssertEqual(ECONNRESET, error.errnoCode)
+            #endif
+        }
+    }
+
+    func testRemoteHalfClosureLeavesOutputOpen() throws {
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+            try receiver.setOption(.allowRemoteHalfClosure, value: true).wait()
+
+            let inputClosed = receiver.eventLoop.makePromise(of: Void.self)
+            try receiver.pipeline.addHandler(
+                FulfillOnFirstEventHandler(userInboundEventTriggeredPromise: inputClosed)
+            ).wait()
+            let received = sender.eventLoop.makePromise(of: Void.self)
+            try sender.pipeline.addHandler(FulfillOnFirstEventHandler(channelReadPromise: received)).wait()
+
+            // The peer sends FIN. That must only close the receiver's input.
+            try sender.close(mode: .output).wait()
+            try inputClosed.futureResult.wait()
+            XCTAssertTrue(receiver.isActive)
+
+            // The other direction still works.
+            try receiver.writeAndFlush(ByteBuffer(string: "X")).wait()
+            try received.futureResult.wait()
+        }
+    }
+
+    func testIdleHalfClosedChannelDoesNotKeepWakingTheEventLoop() throws {
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+            try receiver.setOption(.allowRemoteHalfClosure, value: true).wait()
+
+            let inputClosed = receiver.eventLoop.makePromise(of: Void.self)
+            try receiver.pipeline.addHandler(
+                FulfillOnFirstEventHandler(userInboundEventTriggeredPromise: inputClosed)
+            ).wait()
+            try sender.close(mode: .output).wait()
+            try inputClosed.futureResult.wait()
+
+            // Nothing is left to report for this channel, so the selector should sleep until its timeout. Allow a
+            // few early returns for wakeups that were already pending.
+            let eventLoop = try XCTUnwrap(receiver.eventLoop as? SelectableEventLoop)
+            let returns = try eventLoop.submit { () -> Int in
+                let deadline = NIODeadline.now() + .milliseconds(200)
+                var returns = 0
+                while NIODeadline.now() < deadline {
+                    try eventLoop._selector.whenReady(
+                        strategy: .blockUntilTimeout(deadline - .now()),
+                        onLoopBegin: {}
+                    ) { _ in }
+                    returns += 1
+                }
+                return returns
+            }.wait()
+            XCTAssertLessThan(returns, 10)
+        }
     }
 
     public func testDelayedConnectSetsUpRemotePeerAddress() throws {

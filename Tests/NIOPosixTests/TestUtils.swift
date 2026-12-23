@@ -898,15 +898,9 @@ func forEachCrossConnectedStreamChannelPair<R>(
     _ body: (Channel, Channel) throws -> R
 ) throws -> [R] {
     let r1 = try withCrossConnectedTCPChannels(forceSeparateEventLoops: forceSeparateEventLoops, body)
-    #if os(Windows)
-    // PROBE ONLY: NIOPosix has no PipeChannel on Windows (Bootstrap.swift fatalErrors),
-    // so restrict this harness to TCP to let the socket-level tests actually run.
-    return [r1]
-    #else
     let r2 = try withCrossConnectedPipeChannels(forceSeparateEventLoops: forceSeparateEventLoops, body)
     let r3 = try withCrossConnectedUnixDomainSocketChannels(forceSeparateEventLoops: forceSeparateEventLoops, body)
     return [r1, r2, r3]
-    #endif
 }
 
 extension EventLoopFuture {

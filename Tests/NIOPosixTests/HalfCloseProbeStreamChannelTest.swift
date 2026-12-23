@@ -8,7 +8,42 @@ import XCTest
 import WinSDK
 
 // Runs every SocketChannelTest test under a name the filter selects.
-final class SocketSuiteStreamChannelTest: SocketChannelTest {}
+final class SocketSuiteStreamChannelTest: SocketChannelTest {
+    override func testAsyncSetOption() throws { try super.testAsyncSetOption() }
+    override func testStreamWritesSurviveSocketBackpressure() throws { try super.testStreamWritesSurviveSocketBackpressure() }
+    override func testReadThatExactlyFillsTheBufferSurvivesReadBackpressure() throws { try super.testReadThatExactlyFillsTheBufferSurvivesReadBackpressure() }
+    override func testReadFailsWithConnectionResetWhenPeerResets() throws { try super.testReadFailsWithConnectionResetWhenPeerResets() }
+    override func testRemoteHalfClosureLeavesOutputOpen() throws { try super.testRemoteHalfClosureLeavesOutputOpen() }
+    override func testIdleHalfClosedChannelDoesNotKeepWakingTheEventLoop() throws { try super.testIdleHalfClosedChannelDoesNotKeepWakingTheEventLoop() }
+    override func testDelayedConnectSetsUpRemotePeerAddress() throws { try super.testDelayedConnectSetsUpRemotePeerAddress() }
+    override func testAcceptFailsWithECONNABORTED() throws { try super.testAcceptFailsWithECONNABORTED() }
+    override func testAcceptFailsWithEMFILE() throws { try super.testAcceptFailsWithEMFILE() }
+    override func testAcceptFailsWithENFILE() throws { try super.testAcceptFailsWithENFILE() }
+    override func testAcceptFailsWithENOBUFS() throws { try super.testAcceptFailsWithENOBUFS() }
+    override func testAcceptFailsWithENOMEM() throws { try super.testAcceptFailsWithENOMEM() }
+    override func testAcceptFailsWithEFAULT() throws { try super.testAcceptFailsWithEFAULT() }
+    override func testSetGetOptionClosedServerSocketChannel() throws { try super.testSetGetOptionClosedServerSocketChannel() }
+    override func testConnect() throws { try super.testConnect() }
+    override func testWriteServerSocketChannel() throws { try super.testWriteServerSocketChannel() }
+    override func testWriteAndFlushServerSocketChannel() throws { try super.testWriteAndFlushServerSocketChannel() }
+    override func testConnectServerSocketChannel() throws { try super.testConnectServerSocketChannel() }
+    override func testCloseDuringWriteFailure() throws { try super.testCloseDuringWriteFailure() }
+    override func testWithConfiguredStreamSocket() throws { try super.testWithConfiguredStreamSocket() }
+    override func testWithConfiguredDatagramSocket() throws { try super.testWithConfiguredDatagramSocket() }
+    override func testPendingConnectNotificationOrder() throws { try super.testPendingConnectNotificationOrder() }
+    override func testLocalAndRemoteAddressNotNilInChannelInactiveAndHandlerRemoved() throws { try super.testLocalAndRemoteAddressNotNilInChannelInactiveAndHandlerRemoved() }
+    override func testSocketFlagNONBLOCKWorks() throws { try super.testSocketFlagNONBLOCKWorks() }
+    override func testInstantTCPConnectionResetThrowsError() throws { try super.testInstantTCPConnectionResetThrowsError() }
+    override func testUnprocessedOutboundUserEventFailsOnServerSocketChannel() throws { try super.testUnprocessedOutboundUserEventFailsOnServerSocketChannel() }
+    override func testUnprocessedOutboundUserEventFailsOnSocketChannel() throws { try super.testUnprocessedOutboundUserEventFailsOnSocketChannel() }
+    override func testSetSockOptDoesNotOverrideExistingFlags() throws { try super.testSetSockOptDoesNotOverrideExistingFlags() }
+    override func testServerChannelDoesNotBreakIfAcceptingFailsWithEINVAL() throws { try super.testServerChannelDoesNotBreakIfAcceptingFailsWithEINVAL() }
+    override func testWeAreInterestedInReadEOFWhenChannelIsConnectedOnTheServerSide() throws { try super.testWeAreInterestedInReadEOFWhenChannelIsConnectedOnTheServerSide() }
+    override func testWeAreInterestedInReadEOFWhenChannelIsConnectedOnTheClientSide() throws { try super.testWeAreInterestedInReadEOFWhenChannelIsConnectedOnTheClientSide() }
+    override func testServerClosesTheConnectionImmediately() throws { try super.testServerClosesTheConnectionImmediately() }
+    override func testSimpleMPTCP() throws { try super.testSimpleMPTCP() }
+    override func testBaseSocketChannelWithUnderlyingTransport() throws { try super.testBaseSocketChannelWithUnderlyingTransport() }
+}
 
 final class HalfCloseProbeStreamChannelTest: XCTestCase {
     private func connectedPair() throws -> (Socket, Socket, ServerSocket) {

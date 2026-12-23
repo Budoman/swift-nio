@@ -190,47 +190,43 @@ extension Shutdown {
 // MARK: _BSDSocketProtocol implementation
 extension NIOBSDSocket {
     /// Runs a Winsock data-path call and converts its error reporting into an
-    /// `IOResult`, mirroring what `Posix.syscall` does for errno on POSIX
-    /// platforms. A `WSAEWOULDBLOCK` failure becomes `.wouldBlock(0)` and any
-    /// other failure throws an `IOError`.
+    /// `IOResult`, mirroring what the free function `syscall` in `System.swift`
+    /// does for errno on POSIX platforms. A `WSAEWOULDBLOCK` failure becomes
+    /// `.wouldBlock(0)` and any other failure throws an `IOError`.
     ///
     /// Unlike the POSIX variant there is no `EINTR` retry loop. `WSAEINTR` only
     /// arises from the legacy `WSACancelBlockingCall`, which never applies to
     /// the nonblocking sockets used here.
-    @inline(never)
-    static func winsockSyscall<Value: FixedWidthInteger>(
+    private static func winsockSyscall(
         where function: String = #function,
-        _ body: () -> Value
-    ) throws -> IOResult<Value> {
+        _ body: () -> CInt
+    ) throws -> IOResult<Int> {
         let result = body()
-        if result == -1 {  // SOCKET_ERROR
+        if result == SOCKET_ERROR {
             let error = WSAGetLastError()
             if error == WSAEWOULDBLOCK {
                 return .wouldBlock(0)
             }
             throw IOError(winsock: error, reason: function)
         }
-        return .processed(result)
+        return .processed(Int(result))
     }
 
     /// Variant for Winsock calls that report the transferred count through a
     /// `DWORD` out-parameter. The wrapper owns that slot, hands it to `body`,
     /// and reads it only after the call succeeds. A failing call may leave any
     /// value in the slot, and it is never read.
-    @inline(never)
-    static func winsockSyscall<Value: FixedWidthInteger>(
+    private static func winsockSyscall(
         where function: String = #function,
         _ body: (_ transferred: inout DWORD) -> CInt
-    ) throws -> IOResult<Value> {
+    ) throws -> IOResult<Int> {
         var transferred: DWORD = 0
-        if body(&transferred) == SOCKET_ERROR {
-            let error = WSAGetLastError()
-            if error == WSAEWOULDBLOCK {
-                return .wouldBlock(0)
-            }
-            throw IOError(winsock: error, reason: function)
+        switch try Self.winsockSyscall(where: function, { body(&transferred) }) {
+        case .wouldBlock:
+            return .wouldBlock(0)
+        case .processed:
+            return .processed(Int(transferred))
         }
-        return .processed(Value(transferred))
     }
 
     @inline(never)
@@ -336,9 +332,9 @@ extension NIOBSDSocket {
         buffer buf: UnsafeMutableRawPointer,
         length len: size_t
     ) throws -> IOResult<size_t> {
-        try winsockSyscall {
+        try Self.winsockSyscall {
             CNIOWindows_recv(s, buf, CInt(len), 0)
-        }.map(size_t.init)
+        }
     }
 
     @inline(never)
@@ -375,7 +371,7 @@ extension NIOBSDSocket {
         }
 
         // FIXME(compnerd) is the socket guaranteed to not be overlapped?
-        return try winsockSyscall { transferred in
+        return try Self.winsockSyscall { transferred in
             WSARecvMsg(s, lpMsg, &transferred, nil, nil)
         }
     }
@@ -386,6 +382,29 @@ extension NIOBSDSocket {
         msgHdr lpMsg: UnsafePointer<msghdr>,
         flags dwFlags: CInt
     ) throws -> IOResult<size_t> {
+        let WSASendMsg = try Self.lookupWSASendMsg(socket: Handle)
+
+        let lpMsg: LPWSAMSG = UnsafeMutablePointer<WSAMSG>(mutating: lpMsg)
+        // FIXME(compnerd) is the socket guaranteed to not be overlapped?
+        return try Self.winsockSyscall { transferred in
+            WSASendMsg(
+                Handle,
+                lpMsg,
+                DWORD(dwFlags),
+                &transferred,
+                nil,
+                nil
+            )
+        }
+    }
+
+    /// Resolves the `WSASendMsg` extension function for the given socket.
+    ///
+    /// Winsock does not export `WSASendMsg` for direct linking, it has to be looked up per
+    /// socket through `WSAIoctl`.
+    private static func lookupWSASendMsg(
+        socket Handle: NIOBSDSocket.Handle
+    ) throws -> LPFN_WSASENDMSG {
         // TODO(compnerd) see comment above
         var InBuffer = WSAID_WSASENDMSG
         var pfnWSASendMsg: LPFN_WSASENDMSG?
@@ -410,19 +429,7 @@ extension NIOBSDSocket {
                 reason: "sendmsg"
             )
         }
-
-        let lpMsg: LPWSAMSG = UnsafeMutablePointer<WSAMSG>(mutating: lpMsg)
-        // FIXME(compnerd) is the socket guaranteed to not be overlapped?
-        return try winsockSyscall { transferred in
-            WSASendMsg(
-                Handle,
-                lpMsg,
-                DWORD(dwFlags),
-                &transferred,
-                nil,
-                nil
-            )
-        }
+        return WSASendMsg
     }
 
     @inline(never)
@@ -431,9 +438,9 @@ extension NIOBSDSocket {
         buffer buf: UnsafeRawPointer,
         length len: size_t
     ) throws -> IOResult<size_t> {
-        try winsockSyscall {
+        try Self.winsockSyscall {
             CNIOWindows_send(s, buf, CInt(len), 0)
-        }.map(size_t.init)
+        }
     }
 
     @inline(never)
@@ -442,7 +449,7 @@ extension NIOBSDSocket {
         iovecs: UnsafeBufferPointer<IOVector>
     ) throws -> IOResult<Int> {
         let ptr = UnsafeMutablePointer(mutating: iovecs.baseAddress)
-        return try winsockSyscall { transferred in
+        return try Self.winsockSyscall { transferred in
             WSASend(s, ptr, UInt32(iovecs.count), &transferred, 0, nil, nil)
         }
     }
@@ -508,7 +515,41 @@ extension NIOBSDSocket {
     )
         throws -> IOResult<Int>
     {
-        .processed(Int(CNIOWindows_sendmmsg(socket, msgvec, vlen, flags)))
+        // Winsock has no `sendmmsg`, so send the messages one at a time, in the same way the
+        // Darwin shim does. The `WSASendMsg` extension function is resolved once for the whole
+        // batch rather than once per message.
+        guard vlen > 0 else {
+            return .processed(0)
+        }
+        let WSASendMsg = try Self.lookupWSASendMsg(socket: socket)
+
+        for i in 0..<Int(vlen) {
+            var dwNumberOfBytesSent: DWORD = 0
+            // FIXME(compnerd) is the socket guaranteed to not be overlapped?
+            let iResult = withUnsafeMutablePointer(to: &msgvec[i].msg_hdr) { lpMsg in
+                WSASendMsg(socket, lpMsg, DWORD(flags), &dwNumberOfBytesSent, nil, nil)
+            }
+
+            if iResult == SOCKET_ERROR {
+                let error = WSAGetLastError()
+                guard i > 0 else {
+                    // Nothing was sent at all. Report a blocking socket as such, which is what
+                    // the POSIX implementation's `syscall(blocking: true)` wrapper does, and
+                    // report anything else as an error.
+                    if error == WSAEWOULDBLOCK {
+                        return .wouldBlock(0)
+                    }
+                    throw IOError(winsock: error, reason: "sendmmsg")
+                }
+                // Earlier messages were sent successfully, so report a short send and leave the
+                // caller to retry the rest, as the Darwin shim does.
+                return .processed(i)
+            }
+
+            msgvec[i].msg_len = CUnsignedInt(dwNumberOfBytesSent)
+        }
+
+        return .processed(Int(vlen))
     }
 
     // NOTE: this should return a `ssize_t`, however, that is not a standard
